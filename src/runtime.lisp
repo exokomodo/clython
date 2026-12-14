@@ -136,6 +136,7 @@
 
    ;; Protocols (generic functions)
    #:py-repr
+   #:py-repr-string
    #:py-str-of
    #:py-bool-val
    #:py-eq
@@ -855,8 +856,59 @@
                     (%format-py-float i :for-complex t))))))
 (defmethod py-str-of ((obj py-complex)) (py-repr obj))
 
+;;; String repr escaping -----------------------------------------------------
+;;;
+;;; CPython's repr() must round-trip: eval(repr(x)) == x. That requires
+;;; escaping, plus picking a quote character the body does not contain.
+
+(defun %py-char-printable-p (ch)
+  "True when CH is 'printable' in CPython's sense (Py_UNICODE_ISPRINTABLE).
+   Non-printable means Unicode general category Cc, Cf, Cs, Co, Cn, Zl, Zp or
+   Zs — except ASCII space (U+0020), which is always printable."
+  (or (char= ch #\Space)
+      (not (member (sb-unicode:general-category ch)
+                   '(:cc :cf :cs :co :cn :zl :zp :zs)))))
+
+(defun %py-escape-unprintable (ch stream)
+  "Write CH to STREAM as a \\xNN, \\uNNNN or \\UNNNNNNNN escape, as CPython does."
+  (let ((code (char-code ch)))
+    (cond
+      ((< code #x100)   (format stream "\\x~(~2,'0x~)" code))
+      ((< code #x10000) (format stream "\\u~(~4,'0x~)" code))
+      (t                (format stream "\\U~(~8,'0x~)" code)))))
+
+(defun py-repr-string (str)
+  "Return the Python repr() of the CL string STR, including surrounding quotes.
+
+   Follows CPython:
+     1. Single quotes by default.
+     2. If the body contains ' but no \", use double quotes instead.
+     3. Otherwise ' is backslash-escaped.
+     4. Backslash is escaped first, then \\n / \\r / \\t, then any remaining
+        non-printable character as a hex escape.
+
+   Escaping backslash first is required: doing it last would re-escape the
+   backslashes introduced by the other rules."
+  (let ((quote-char (if (and (find #\' str) (not (find #\" str)))
+                        #\"
+                        #\')))
+    (with-output-to-string (s)
+      (write-char quote-char s)
+      (loop for ch across str do
+        (cond
+          ;; Backslash first — everything emitted below inserts backslashes.
+          ((char= ch #\\)        (write-string "\\\\" s))
+          ;; Only the active quote needs escaping; the other is literal.
+          ((char= ch quote-char) (write-char #\\ s) (write-char ch s))
+          ((char= ch #\Newline)  (write-string "\\n" s))
+          ((char= ch #\Return)   (write-string "\\r" s))
+          ((char= ch #\Tab)      (write-string "\\t" s))
+          ((%py-char-printable-p ch) (write-char ch s))
+          (t (%py-escape-unprintable ch s))))
+      (write-char quote-char s))))
+
 (defmethod py-repr ((obj py-str))
-  (format nil "'~A'" (py-str-value obj)))
+  (py-repr-string (py-str-value obj)))
 (defmethod py-str-of ((obj py-str))
   (py-str-value obj))
 
@@ -885,7 +937,7 @@
 (defun repr-dict-key (k)
   "Repr a dict hash-table key (which is a CL value, not a py-object)."
   (typecase k
-    (string  (format nil "'~A'" k))
+    (string  (py-repr-string k))
     (integer (format nil "~A" k))
     (float   (format nil "~A" k))
     (t       (if (eq k :none) "None" (format nil "~A" k)))))

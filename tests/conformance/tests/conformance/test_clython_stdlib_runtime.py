@@ -508,3 +508,207 @@ class TestStrSplitlines:
         out, _, rc = clython_run(r"print('a\r\nb'.splitlines())")
         assert rc == 0
         assert out == "['a', 'b']"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# dict() constructor key normalisation
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestDictConstructorKeys:
+    """dict() must normalise keys the way dict literals and d[k]=v do.
+
+    Regression guard: the dict() builtin wrote straight into the hash table
+    and only unwrapped py-str, so dict([(1, 'a')]) produced a key that no
+    lookup could ever match — `1 in d` was False and d[1] raised KeyError,
+    while the equivalent literal {1: 'a'} worked fine.
+    """
+
+    def test_int_keys_are_usable(self):
+        out, _, rc = clython_run("d = dict([(1, 'a')])\nprint(d, 1 in d, d[1])")
+        assert rc == 0
+        assert out == "{1: 'a'} True a"
+
+    def test_from_zip_with_int_keys(self):
+        out, _, rc = clython_run(
+            "d = dict(zip([1, 2], [3, 4]))\nprint(d[1], d[2])"
+        )
+        assert rc == 0
+        assert out == "3 4"
+
+    def test_str_keys_still_work(self):
+        out, _, rc = clython_run(
+            "d = dict([('a', 1)])\nprint(d, 'a' in d, d['a'])"
+        )
+        assert rc == 0
+        assert out == "{'a': 1} True 1"
+
+    def test_later_duplicate_key_wins(self):
+        out, _, rc = clython_run("print(dict([(1, 'a'), (1, 'b')])[1])")
+        assert rc == 0
+        assert out == "b"
+
+    def test_dict_from_dict_still_works(self):
+        out, _, rc = clython_run("d = dict({1: 2})\nprint(d[1])")
+        assert rc == 0
+        assert out == "2"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# dir() on modules
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestDirOnModules:
+    """dir(module) must list the module's contents.
+
+    Regression guard: py-module is a subclass of py-object, and the builtin
+    dir() tested py-object first, so a module matched that branch and dir()
+    read its (empty) instance dict instead of its module dict. Every
+    dir(some_module) call returned []. The existing section-4 test only
+    asserted that `dir(sys)` *parses*, so nothing caught it.
+    """
+
+    def test_dir_module_is_not_empty(self):
+        out, _, rc = clython_run("import math\nprint(len(dir(math)) > 0)")
+        assert rc == 0
+        assert out == "True"
+
+    def test_dir_module_lists_known_functions(self):
+        out, _, rc = clython_run(
+            "import math\nd = dir(math)\nprint('sqrt' in d, 'floor' in d)"
+        )
+        assert rc == 0
+        assert out == "True True"
+
+    def test_dir_module_is_sorted(self):
+        out, _, rc = clython_run("import json\nd = dir(json)\nprint(d == sorted(d))")
+        assert rc == 0
+        assert out == "True"
+
+    def test_dir_module_includes_dunder_name(self):
+        out, _, rc = clython_run("import string\nprint('__name__' in dir(string))")
+        assert rc == 0
+        assert out == "True"
+
+    def test_dir_across_several_modules(self):
+        out, _, rc = clython_run(
+            "import itertools, json, string\n"
+            "print('islice' in dir(itertools), 'dumps' in dir(json), "
+            "'digits' in dir(string))"
+        )
+        assert rc == 0
+        assert out == "True True True"
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# builtin keyword arguments
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+class TestBuiltinKeywordArgs:
+    """Builtins must honour their keyword arguments, not just positional ones.
+
+    Regression guard: several builtins read only `(second args)` and never
+    consulted *current-kwargs*, so the keyword form was silently ignored and
+    produced a wrong answer rather than an error. enumerate(x, start=1) counted
+    from 0; int('10', base=2) parsed as decimal; round(x, ndigits=2) ignored the
+    precision; min/max(default=...) raised ValueError on an empty sequence.
+    """
+
+    def test_enumerate_start_keyword(self):
+        out, _, rc = clython_run("print(list(enumerate('ab', start=1)))")
+        assert rc == 0
+        assert out == "[(1, 'a'), (2, 'b')]"
+
+    def test_enumerate_start_positional_still_works(self):
+        out, _, rc = clython_run("print(list(enumerate('ab', 1)))")
+        assert rc == 0
+        assert out == "[(1, 'a'), (2, 'b')]"
+
+    def test_enumerate_default_start_is_zero(self):
+        out, _, rc = clython_run("print(list(enumerate('ab')))")
+        assert rc == 0
+        assert out == "[(0, 'a'), (1, 'b')]"
+
+    def test_int_base_keyword(self):
+        out, _, rc = clython_run("print(int('10', base=2), int('ff', base=16))")
+        assert rc == 0
+        assert out == "2 255"
+
+    def test_int_base_positional_still_works(self):
+        out, _, rc = clython_run("print(int('ff', 16))")
+        assert rc == 0
+        assert out == "255"
+
+    def test_round_ndigits_keyword(self):
+        out, _, rc = clython_run("print(round(3.14159, ndigits=2))")
+        assert rc == 0
+        assert out == "3.14"
+
+    def test_round_ndigits_positional_still_works(self):
+        out, _, rc = clython_run("print(round(3.14159, 2))")
+        assert rc == 0
+        assert out == "3.14"
+
+    def test_max_default_on_empty(self):
+        out, _, rc = clython_run("print(max([], default=9))")
+        assert rc == 0
+        assert out == "9"
+
+    def test_min_default_on_empty(self):
+        out, _, rc = clython_run("print(min([], default=0))")
+        assert rc == 0
+        assert out == "0"
+
+    def test_default_ignored_when_sequence_is_non_empty(self):
+        out, _, rc = clython_run("print(min([1, 2], default=99), max([1, 2], default=99))")
+        assert rc == 0
+        assert out == "1 2"
+
+    def test_max_key_returns_original_item(self):
+        """key= selects by f(item) but returns the item itself.
+
+        Regression guard: min/max read `default` from kwargs but ignored
+        `key` entirely, so max([1,2], key=lambda x:-x) returned 2 instead
+        of 1 — silently wrong, no error.
+        """
+        out, _, rc = clython_run("print(max([1, 2], key=lambda x: -x))")
+        assert rc == 0
+        assert out == "1"
+
+    def test_min_key_returns_original_item(self):
+        out, _, rc = clython_run("print(min([1, 2], key=lambda x: -x))")
+        assert rc == 0
+        assert out == "2"
+
+    def test_max_key_on_varargs(self):
+        out, _, rc = clython_run("print(max('a', 'bb', key=len))")
+        assert rc == 0
+        assert out == "bb"
+
+    def test_min_key_on_tuples(self):
+        out, _, rc = clython_run(
+            "print(min([(1, 'b'), (2, 'a')], key=lambda t: t[1]))"
+        )
+        assert rc == 0
+        assert out == "(2, 'a')"
+
+    def test_min_max_key_keeps_first_on_ties(self):
+        """CPython returns the first extreme item when keys compare equal."""
+        out, _, rc = clython_run(
+            "a = [(1, 'x'), (2, 'x')]\n"
+            "print(max(a, key=lambda t: t[1]), min(a, key=lambda t: t[1]))"
+        )
+        assert rc == 0
+        assert out == "(1, 'x') (1, 'x')"
+
+    def test_min_max_still_raise_without_default(self):
+        out, _, rc = clython_run(
+            "try:\n"
+            "    min([])\n"
+            "except ValueError:\n"
+            "    print('raised')"
+        )
+        assert rc == 0
+        assert out == "raised"

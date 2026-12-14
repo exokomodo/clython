@@ -240,3 +240,6 @@ __marimo__/
 
 
 .ralph
+
+# Local pytest virtualenv used by conformance targets
+.test-venv/

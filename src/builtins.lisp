@@ -139,7 +139,8 @@
   (if (null args)
       (make-py-int 0)
       (let ((obj (first args))
-            (base (second args)))
+            (base (or (second args)
+                      (cdr (assoc "base" *current-kwargs* :test #'string=)))))
         (cond
           ((typep obj 'py-int)   obj)
           ((typep obj 'py-float) (make-py-int (truncate (py-float-value obj))))
@@ -417,13 +418,15 @@
                       (setf (gethash k (py-dict-value result)) v))
                     (py-dict-value src)))
           (t
-           ;; iterable of 2-element iterables
+           ;; iterable of 2-element iterables.
+           ;; Route through py-setitem so keys are normalised the same way
+           ;; dict literals and d[k]=v are. Storing into the hash table
+           ;; directly only unwrapped py-str, so dict([(1,"a")]) produced a
+           ;; key no lookup could ever match.
            (dolist (pair (collect-iter src))
-             (let* ((k   (py-getitem pair (make-py-int 0)))
-                    (v   (py-getitem pair (make-py-int 1)))
-                    ;; normalise py-str keys to CL strings for hash lookup
-                    (hk  (if (typep k 'py-str) (py-str-value k) k)))
-               (setf (gethash hk (py-dict-value result)) v)))))))
+             (let ((k (py-getitem pair (make-py-int 0)))
+                   (v (py-getitem pair (make-py-int 1))))
+               (py-setitem result k v)))))))
     ;; Merge keyword arguments (keys are already CL strings from the evaluator)
     (dolist (kw *current-kwargs*)
       (setf (gethash (car kw) (py-dict-value result)) (cdr kw)))
@@ -447,6 +450,10 @@
   (py-abs obj))
 
 (defbuiltin +builtin-round+ "round" (number &optional (ndigits nil ndigits-p))
+  ;; round(x, ndigits=n) — accept the keyword form as well as positional.
+  (let ((kw (cdr (assoc "ndigits" *current-kwargs* :test #'string=))))
+    (when (and kw (not ndigits-p))
+      (setf ndigits kw ndigits-p t)))
   (let ((val (cond
                ((typep number 'py-int) (py-int-value number))
                ((typep number 'py-float) (py-float-value number))
@@ -471,20 +478,42 @@
                         (not (typep (first args) 'py-int))
                         (not (typep (first args) 'py-float)))
                    (collect-iter (first args))
-                   args)))
-    (when (null items)
-      (clython.runtime:py-raise "ValueError" "min() arg is an empty sequence"))
-    (reduce (lambda (a b) (if (py-lt a b) a b)) items)))
+                   args))
+        (default (cdr (assoc "default" *current-kwargs* :test #'string=)))
+        (key-fn (cdr (assoc "key" *current-kwargs* :test #'string=))))
+    ;; default= applies only to an empty sequence; with items present CPython
+    ;; ignores it.
+    (cond
+      ((and (null items) default) default)
+      ((null items)
+       (clython.runtime:py-raise "ValueError" "min() arg is an empty sequence"))
+      ;; key= compares f(a) against f(b) but still returns the original item.
+      ;; CPython keeps the first item on ties, so compare strictly.
+      (key-fn (reduce (lambda (a b)
+                        (if (py-lt (py-call key-fn b) (py-call key-fn a)) b a))
+                      items))
+      (t (reduce (lambda (a b) (if (py-lt a b) a b)) items)))))
 
 (defbuiltin +builtin-max+ "max" (&rest args)
   (let ((items (if (and (= (length args) 1)
                         (not (typep (first args) 'py-int))
                         (not (typep (first args) 'py-float)))
                    (collect-iter (first args))
-                   args)))
-    (when (null items)
-      (clython.runtime:py-raise "ValueError" "max() arg is an empty sequence"))
-    (reduce (lambda (a b) (if (py-gt a b) a b)) items)))
+                   args))
+        (default (cdr (assoc "default" *current-kwargs* :test #'string=)))
+        (key-fn (cdr (assoc "key" *current-kwargs* :test #'string=))))
+    ;; default= applies only to an empty sequence; with items present CPython
+    ;; ignores it.
+    (cond
+      ((and (null items) default) default)
+      ((null items)
+       (clython.runtime:py-raise "ValueError" "max() arg is an empty sequence"))
+      ;; key= compares f(a) against f(b) but still returns the original item.
+      ;; CPython keeps the first item on ties, so compare strictly.
+      (key-fn (reduce (lambda (a b)
+                        (if (py-gt (py-call key-fn b) (py-call key-fn a)) b a))
+                      items))
+      (t (reduce (lambda (a b) (if (py-gt a b) a b)) items)))))
 
 (defbuiltin +builtin-divmod+ "divmod" (a b)
   ;; Check for user-defined __divmod__ first
@@ -639,7 +668,9 @@
 
 (defbuiltin +builtin-enumerate+ "enumerate" (&rest args)
   (let* ((iterable (first args))
-         (start (if (second args) (py-int-value (second args)) 0))
+         (start-arg (or (second args)
+                        (cdr (assoc "start" *current-kwargs* :test #'string=))))
+         (start (if start-arg (py-int-value start-arg) 0))
          (it (py-iter iterable))
          (counter start))
     (make-py-iterator
@@ -772,9 +803,13 @@
               ;; Default: collect names from instance dict + class hierarchy
               (let ((names nil))
                 ;; Instance dict
+                ;; NOTE: py-module is a subclass of py-object, so it must be
+                ;; tested FIRST — otherwise a module matches the py-object
+                ;; branch and we read its (empty) instance dict instead of its
+                ;; module dict, making dir(some_module) return [].
                 (let ((d (cond
-                           ((typep obj 'py-object) (py-object-dict obj))
                            ((typep obj 'py-module) (py-module-dict obj))
+                           ((typep obj 'py-object) (py-object-dict obj))
                            (t nil))))
                   (when (hash-table-p d)
                     (maphash (lambda (k v)
