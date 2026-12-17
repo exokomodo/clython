@@ -47,4 +47,4 @@ mapped to Language Reference sections.
 
 ## License
 
-CC0 1.0 Universal — see [LICENSE](LICENSE).
+MIT No Attribution (MIT-0) — see [LICENSE](LICENSE).
